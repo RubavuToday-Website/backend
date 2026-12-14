@@ -6,6 +6,7 @@ const AMAKURU_DEPARTMENTS = Object.freeze([
   'Mu Karere',
   'Mu Mahanga',
   'Ubuvumbuzi',
+  'Uburezi',
 ]);
 
 function isAmakuruCategory(category) {

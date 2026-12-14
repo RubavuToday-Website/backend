@@ -25,10 +25,33 @@ const {
   normalizeAmakuruDepartment,
   requiresAmakuruDepartmentOnUpdate,
 } = require('./services/amakuruDepartments');
+const { normalizeArticleLanguage } = require('./services/articleLanguage');
+
+function articleLanguageOf(post) {
+  return normalizeArticleLanguage(post?.language, 'rw');
+}
+
+function withArticleLanguage(url, language) {
+  const parsed = new URL(url);
+  parsed.searchParams.set('lang', articleLanguageOf({ language }));
+  return parsed.toString();
+}
+
+function articleLanguageMetaTags(post, canonicalUrl) {
+  const language = articleLanguageOf(post);
+  const alternate = language === 'rw' ? 'en' : 'rw';
+  return [
+    `<link rel="alternate" hreflang="${language}" href="${escapeHtml(canonicalUrl)}" />`,
+    `<link rel="alternate" hreflang="${alternate}" href="${escapeHtml(withArticleLanguage(canonicalUrl, alternate))}" />`,
+    `<link rel="alternate" hreflang="x-default" href="${escapeHtml(withArticleLanguage(canonicalUrl, 'rw'))}" />`,
+  ];
+}
 
 const {
   validatePostImageFiles,
   COMPRESS_IMAGE_URL,
+  COUNT_MESSAGE,
+  POST_MAX_IMAGES,
 } = require('./services/imageValidation');
 
 const { createPublicRateLimiter, getClientIp } = require('./middleware/rateLimiter');
@@ -140,7 +163,7 @@ const PUBLIC_CACHE_TTL = {
 };
 
 const PUBLIC_POST_DETAIL_FIELDS = `
-  id, title, slug, category, description, summary, subtitle, excerpt,
+  id, title, slug, category, language, description, summary, subtitle, excerpt,
   image, images, content_blocks, createdDate, published_at, youtube_url, youtube_urls,
   Author, author_profile_image, author_profile_image_url, tags, location,
   views, seo_title, seo_description, seo_keywords, status
@@ -688,13 +711,20 @@ function imageFileFilter(req, file, cb) {
    MULTER UPLOAD
 ========================================================= */
 
+/* Every dashboard image upload (posts, profiles, ads, media library) is
+   capped at the same size so the rule cannot be bypassed from any role. */
+const IMAGE_UPLOAD_MAX_BYTES = 300 * 1024; // 300 KB
+const IMAGE_UPLOAD_MAX_KB = IMAGE_UPLOAD_MAX_BYTES / 1024;
+
 const upload = multer({
   storage,
 
   fileFilter: imageFileFilter,
 
   limits: {
-    fileSize: 15 * 1024 * 1024,
+    fileSize: IMAGE_UPLOAD_MAX_BYTES + 1,
+
+    fieldSize: 5 * 1024 * 1024,
 
     files: 12
   }
@@ -704,7 +734,7 @@ const profileUpload = multer({
   storage: multer.memoryStorage(),
   fileFilter: imageFileFilter,
   limits: {
-    fileSize: 5 * 1024 * 1024,
+    fileSize: IMAGE_UPLOAD_MAX_BYTES + 1,
     files: 1
   }
 });
@@ -712,13 +742,12 @@ const profileUpload = multer({
 /* =========================================================
    POST IMAGE UPLOAD (Admin / Chief Editor / Employee)
    ---------------------------------------------------------
-   A post may carry at most 2 images and each image may be at
-   most 120 KB. These limits are enforced here so they apply to
+   A post may carry at most 3 images and each image may be at
+   most 300 KB. These limits are enforced here so they apply to
    every role and cannot be bypassed from the browser.
 ========================================================= */
 
-const POST_IMAGE_MAX_BYTES = 120 * 1024; // 120 KB
-const POST_MAX_IMAGES = 2;
+const POST_IMAGE_MAX_BYTES = IMAGE_UPLOAD_MAX_BYTES;
 
 const ARTICLE_TITLE_MAX_LENGTH = 119;
 
@@ -730,7 +759,7 @@ const postUpload = multer({
   fileFilter: imageFileFilter,
   limits: {
     /* busboy rejects a file the moment its size reaches `fileSize`, so we
-       pass POST_IMAGE_MAX_BYTES + 1 to allow a file of exactly 120 KB and
+       pass POST_IMAGE_MAX_BYTES + 1 to allow a file of exactly 300 KB and
        reject anything larger. validatePostImages() below is the exact,
        authoritative check. */
     fileSize: POST_IMAGE_MAX_BYTES + 1,
@@ -753,7 +782,7 @@ function postImageUpload(req, res, next) {
       if (error instanceof multer.MulterError) {
         if (error.code === 'LIMIT_FILE_SIZE') {
           return res.status(400).json({
-            error: `Each image must be 120 KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`
+            error: `Each image must be ${IMAGE_UPLOAD_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`
           });
         }
 
@@ -762,7 +791,7 @@ function postImageUpload(req, res, next) {
           error.code === 'LIMIT_UNEXPECTED_FILE'
         ) {
           return res.status(400).json({
-            error: 'You can upload at most 2 images per post.'
+            error: COUNT_MESSAGE
           });
         }
 
@@ -799,7 +828,7 @@ function validatePostImages(files) {
   const list = Array.isArray(files) ? files.filter(Boolean) : [];
 
   if (list.length > POST_MAX_IMAGES) {
-    return 'You can upload at most 2 images per post.';
+    return COUNT_MESSAGE;
   }
 
   const tooLarge = list.find(
@@ -807,7 +836,7 @@ function validatePostImages(files) {
   );
 
   if (tooLarge) {
-    return `Each image must be 120 KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
+    return `Each image must be ${IMAGE_UPLOAD_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
   }
 
   return validatePostImageFiles(list);
@@ -991,9 +1020,122 @@ const ALLOWED_BLOCK_TYPES = new Set([
   'heading',
   'image',
   'quote',
+  'list',
   'divider',
   'video',
 ]);
+
+const MAX_RUNS_PER_BLOCK = 4000;
+const MAX_RUN_TEXT_LENGTH = 50000;
+const MAX_LIST_ITEMS = 300;
+const MAX_LIST_ITEM_LENGTH = 5000;
+
+function sanitizeRichHref(value) {
+  const href = String(value || '').trim().slice(0, 2000);
+  if (!href) return null;
+  if (/^(javascript|data|vbscript|file):/i.test(href)) return null;
+  if (/^(https?:\/\/|mailto:|tel:)/i.test(href)) return href;
+  if (href.startsWith('/') || href.startsWith('#')) return href;
+  return null;
+}
+
+function sanitizeRichRuns(rawRuns) {
+  if (!Array.isArray(rawRuns)) return null;
+
+  const runs = [];
+
+  for (let i = 0; i < rawRuns.length && runs.length < MAX_RUNS_PER_BLOCK; i += 1) {
+    const item = rawRuns[i];
+    if (!item || typeof item !== 'object') continue;
+
+    const text = String(
+      item.text !== undefined ? item.text : item.t || ''
+    ).slice(0, MAX_RUN_TEXT_LENGTH);
+
+    if (!text) continue;
+
+    const run = { text };
+
+    if (item.bold === true || item.b === true) run.bold = true;
+    if (item.italic === true || item.i === true) run.italic = true;
+    if (item.underline === true || item.u === true) run.underline = true;
+
+    const href = sanitizeRichHref(item.href || item.link);
+    if (href) run.href = href;
+
+    runs.push(run);
+  }
+
+  return runs.length > 0 ? runs : null;
+}
+
+function richRunsToText(runs) {
+  if (!Array.isArray(runs)) return '';
+  return runs.map((run) => String(run && run.text ? run.text : '')).join('');
+}
+
+function extractEmbeddedYouTubeId(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
+
+  let candidate = raw;
+
+  if (/<iframe\b/i.test(raw)) {
+    const match = raw.match(
+      /<iframe\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    );
+    if (!match) return null;
+    candidate = String(match[1] || match[2] || match[3] || '')
+      .replace(/&amp;/g, '&')
+      .trim();
+  }
+
+  return parseYoutubeVideoId(candidate);
+}
+
+function isDirectVideoFileUrl(value) {
+  const raw = String(value || '').trim();
+  if (!isValidHttpUrl(raw)) return false;
+  if (/\.(mp4|m4v|webm|ogv|ogg|mov)(?:[?#].*)?$/i.test(raw)) return true;
+  try {
+    const parsed = new URL(raw);
+    return /\/video\/upload\//i.test(parsed.pathname);
+  } catch (e) {
+    return false;
+  }
+}
+
+function sanitizeVideoBlock(block) {
+  const rawUrl = String(block.url || '').slice(0, 4000).trim();
+  const declaredId =
+    block.videoId && /^[a-zA-Z0-9_-]{11}$/.test(String(block.videoId))
+      ? String(block.videoId)
+      : null;
+  const videoId = declaredId || extractEmbeddedYouTubeId(rawUrl);
+
+  if (videoId) {
+    return {
+      type: 'video',
+      provider: 'youtube',
+      videoId,
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+      caption: String(block.caption || '').slice(0, 1000).trim(),
+    };
+  }
+
+  // Arbitrary HTML (including non-YouTube embed code) is rejected outright.
+  if (!rawUrl || rawUrl.includes('<') || !isDirectVideoFileUrl(rawUrl)) {
+    return null;
+  }
+
+  return {
+    type: 'video',
+    provider: 'file',
+    url: rawUrl,
+    caption: String(block.caption || '').slice(0, 1000).trim(),
+  };
+}
 
 function sanitizeBlock(block) {
   if (!block || typeof block !== 'object') {
@@ -1004,44 +1146,97 @@ function sanitizeBlock(block) {
     return null;
   }
 
+  if (block.type === 'video') {
+    return sanitizeVideoBlock(block);
+  }
+
   const clean = {
     type: block.type,
   };
 
   if (block.type === 'paragraph') {
+    const runs = sanitizeRichRuns(block.runs);
     clean.text = String(block.text || '').trim().slice(0, 50000);
 
-    if (!clean.text) {
+    if (runs) {
+      clean.runs = runs;
+      if (!clean.text) {
+        clean.text = richRunsToText(runs).trim().slice(0, 50000);
+      }
+    }
+
+    if (!clean.text && !clean.runs) {
       return null;
     }
   }
 
   if (block.type === 'heading') {
+    const level = Number(block.level);
+    const runs = sanitizeRichRuns(block.runs);
+    clean.level = [2, 3, 4].includes(level) ? level : 2;
     clean.text = String(block.text || '').trim().slice(0, 500);
 
-    if (!clean.text) {
+    if (runs) {
+      clean.runs = runs;
+      if (!clean.text) {
+        clean.text = richRunsToText(runs).trim().slice(0, 500);
+      }
+    }
+
+    if (!clean.text && !clean.runs) {
       return null;
     }
   }
 
   if (block.type === 'quote') {
+    const runs = sanitizeRichRuns(block.runs);
     clean.text = String(block.text || '').trim().slice(0, 5000);
 
-    if (!clean.text) {
+    if (runs) {
+      clean.runs = runs;
+      if (!clean.text) {
+        clean.text = richRunsToText(runs).trim().slice(0, 5000);
+      }
+    }
+
+    if (!clean.text && !clean.runs) {
       return null;
     }
+  }
+
+  if (block.type === 'list') {
+    const items = (Array.isArray(block.items) ? block.items : [])
+      .slice(0, MAX_LIST_ITEMS)
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+
+        const runs = sanitizeRichRuns(item.runs);
+        let text = String(item.text || '').trim().slice(0, MAX_LIST_ITEM_LENGTH);
+
+        if (runs && !text) {
+          text = richRunsToText(runs).trim().slice(0, MAX_LIST_ITEM_LENGTH);
+        }
+
+        if (!text && !runs) return null;
+
+        const cleaned = {};
+        if (text) cleaned.text = text;
+        if (runs) cleaned.runs = runs;
+        return cleaned;
+      })
+      .filter(Boolean);
+
+    if (items.length === 0) {
+      return null;
+    }
+
+    clean.ordered = block.ordered === true;
+    clean.items = items;
+    return clean;
   }
 
   if (block.type === 'divider') {
     return { type: 'divider' };
-  }
-
-  if (block.type === 'video') {
-    clean.url = String(block.url || '').trim().slice(0, 2000);
-
-    if (!clean.url) {
-      return null;
-    }
   }
 
   if (block.type === 'image') {
@@ -1388,7 +1583,9 @@ function parsePostListFilters(req) {
     limit: Math.min(parseInt(req.query.limit, 10) || 20, 100),
     search: req.query.search ? String(req.query.search).trim() : '',
     status: req.query.status ? String(req.query.status).trim() : '',
+    language: normalizeArticleLanguage(req.query.language, ''),
     category: req.query.category ? String(req.query.category).trim() : '',
+    department: req.query.department ? String(req.query.department).trim() : '',
     author: req.query.author ? String(req.query.author).trim() : '',
     from: req.query.from ? String(req.query.from).trim() : '',
     to: req.query.to ? String(req.query.to).trim() : '',
@@ -1481,9 +1678,17 @@ async function queryPostList({ fixedWhere = '1=1', fixedParams = [], filters = {
     conditions.push('p.status = ?');
     params.push(filters.status);
   }
+  if (filters.language) {
+    conditions.push('p.language = ?');
+    params.push(filters.language);
+  }
   if (filters.category) {
     conditions.push('p.category = ?');
     params.push(filters.category);
+  }
+  if (filters.department) {
+    conditions.push('LOWER(p.amakuru_department) = LOWER(?)');
+    params.push(filters.department);
   }
   if (filters.author) {
     conditions.push('p.Author LIKE ?');
@@ -2015,15 +2220,18 @@ app.get(
   async (req, res) => {
     try {
       const filters = parsePostListFilters(req);
+      filters.language = normalizeArticleLanguage(req.query.language, 'rw');
 
       if (!filters.hasPaging) {
         /* Public feed: bound result set (array shape preserved). */
         Object.assign(filters, addMaxRowsFilter(filters));
       }
 
-      const cacheKey = 'pub:posts:list:v4:' + JSON.stringify({
+      const cacheKey = 'pub:posts:list:v6:' + JSON.stringify({
         search: filters.search,
+        language: filters.language,
         category: filters.category,
+        department: filters.department,
         hasPaging: filters.hasPaging,
         page: filters.page,
         limit: filters.limit,
@@ -2041,6 +2249,7 @@ app.get(
           p.title,
           p.slug,
           p.category,
+          p.language,
           p.amakuru_department,
           p.image,
           p.createdDate,
@@ -2096,6 +2305,7 @@ app.get(
     const query = String(req.query.q || '').trim();
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 12, 1), 30);
+    const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
 
     if (!query) {
       return res.json({ posts: [], total: 0, page, pageCount: 0, limit });
@@ -2111,10 +2321,12 @@ app.get(
       )`;
       const whereSql = terms.map(() => searchable).join(' AND ');
       const params = terms.flatMap((term) => Array(10).fill(`%${term}%`));
+      const languageSql = articleLanguage ? 'p.language = ? AND ' : '';
+      const languageParams = articleLanguage ? [articleLanguage] : [];
 
       const [[countRow]] = await getPool().query(
-        `SELECT COUNT(*) AS total FROM posts p WHERE p.status = 'approved' AND ${whereSql}`,
-        params
+        `SELECT COUNT(*) AS total FROM posts p WHERE p.status = 'approved' AND ${languageSql}${whereSql}`,
+        [...languageParams, ...params]
       );
 
       const total = Number(countRow.total || 0);
@@ -2122,7 +2334,7 @@ app.get(
       const relevanceParams = Array(6).fill(likeTerms[0]);
       const [rows] = await getPool().query(
         `
-          SELECT p.id, p.title, p.slug, p.category, p.amakuru_department, p.image, p.createdDate,
+          SELECT p.id, p.title, p.slug, p.category, p.language, p.amakuru_department, p.image, p.createdDate,
             p.Author, p.author_profile_image, p.summary, p.excerpt,
             SUBSTRING(p.description, 1, 400) AS description,
             CASE
@@ -2132,11 +2344,11 @@ app.get(
               ELSE 10
             END AS relevance
           FROM posts p
-          WHERE p.status = 'approved' AND ${whereSql}
+          WHERE p.status = 'approved' AND ${languageSql}${whereSql}
           ORDER BY relevance DESC, p.createdDate DESC, p.id DESC
           LIMIT ? OFFSET ?
         `,
-        [...relevanceParams, ...params, limit, offset]
+        [...relevanceParams, ...languageParams, ...params, limit, offset]
       );
 
       const enriched = await attachPostAuthors(rows);
@@ -2160,12 +2372,12 @@ app.get(
   async (req, res) => {
     try {
       const sitemap = await withCache(
-        'pub:sitemap',
+        'pub:sitemap:v2',
         PUBLIC_CACHE_TTL.sitemap,
         async () => {
           const [rows] = await getPool().query(
             `
-              SELECT slug, createdDate
+              SELECT slug, language, createdDate
               FROM posts
               WHERE status = 'approved'
                 AND slug IS NOT NULL
@@ -2177,7 +2389,10 @@ app.get(
           const urls = [
             `  <url>\n    <loc>https://www.rubavutoday.com/</loc>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>`,
             ...rows.map((post) => {
-              const loc = `https://www.rubavutoday.com/${post.slug}.html`;
+              const loc = withArticleLanguage(
+                `https://www.rubavutoday.com/${post.slug}.html`,
+                post.language
+              );
               const lastmod = post.createdDate
                 ? `\n    <lastmod>${new Date(post.createdDate).toISOString()}</lastmod>`
                 : '';
@@ -2238,13 +2453,17 @@ app.get(
           10
         );
 
-      const rawSlug =
-        String(
-          req.query.slug ||
-          ''
-        )
-          .replace(/\.html$/i, '')
-          .trim();
+    const rawSlug =
+      String(
+        req.query.slug ||
+        ''
+      )
+        .replace(/\.html$/i, '')
+        .trim();
+
+      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
+      const languageFilter = 'AND p.language = ?';
+      const languageParams = [articleLanguage];
 
       let cursor = null;
 
@@ -2259,9 +2478,10 @@ app.get(
               FROM posts
               WHERE id = ?
                 AND status = 'approved'
+                AND language = ?
               LIMIT 1
             `,
-            [rawId]
+            [rawId, articleLanguage]
           );
 
         if (cursorRows.length) {
@@ -2278,9 +2498,10 @@ app.get(
               FROM posts
               WHERE slug = ?
                 AND status = 'approved'
+                AND language = ?
               LIMIT 1
             `,
-            [rawSlug]
+            [rawSlug, articleLanguage]
           );
 
         if (cursorRows.length) {
@@ -2321,7 +2542,8 @@ app.get(
           : [];
 
       const cacheKey =
-        'pub:post:next:v2:' +
+        'pub:post:next:v4:' +
+        articleLanguage + ':' +
         (cursor
           ? `${cursor.id}`
           : 'first');
@@ -2337,9 +2559,10 @@ app.get(
                   SELECT
                     p.id,
                     p.title,
-                    p.slug,
-                    p.category,
-                    p.amakuru_department,
+          p.slug,
+          p.category,
+          p.language,
+          p.amakuru_department,
                     p.image,
                     p.createdDate,
                     p.published_at,
@@ -2356,13 +2579,14 @@ app.get(
                     ) AS description
                   FROM posts p
                   WHERE p.status = 'approved'
+                  ${languageFilter}
                   ${olderFilter}
                   ORDER BY
                     p.createdDate DESC,
                     p.id DESC
                   LIMIT 2
                 `,
-                olderParams
+                [...languageParams, ...olderParams]
               );
 
             const next = rows[0] || null;
@@ -2415,7 +2639,8 @@ app.get(
   '/api/posts/:id',
   async (req, res) => {
     try {
-      const cacheKey = 'pub:post:id:' + String(req.params.id);
+      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
+      const cacheKey = `pub:post:id:${articleLanguage}:${String(req.params.id)}`;
 
       const post = await withCache(
         cacheKey,
@@ -2428,9 +2653,11 @@ app.get(
             FROM posts
             WHERE id = ?
             AND status = 'approved'
+            AND language = ?
           `,
               [
-                req.params.id
+                req.params.id,
+                articleLanguage,
               ]
             );
 
@@ -2494,8 +2721,9 @@ app.get(
   async (req, res) => {
     try {
       const normalizedSlug = String(req.params.slug || '').replace(/\.html$/i, '');
+      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
 
-      const cacheKey = 'pub:post:slug:' + normalizedSlug;
+      const cacheKey = `pub:post:slug:${articleLanguage}:${normalizedSlug}`;
 
       const post = await withCache(
         cacheKey,
@@ -2507,9 +2735,10 @@ app.get(
           FROM posts
           WHERE slug = ?
             AND status = 'approved'
+            AND language = ?
           LIMIT 1
         `,
-            [normalizedSlug]
+            [normalizedSlug, articleLanguage]
           );
 
           if (!rows.length) {
@@ -2566,6 +2795,7 @@ app.get(
   async (req, res) => {
     try {
       const postId = parseInt(req.params.id, 10);
+      const requestedLanguage = normalizeArticleLanguage(req.query.lang, 'rw');
 
       if (!postId || postId <= 0) {
         return res.status(404).send('Article not found');
@@ -2577,9 +2807,10 @@ app.get(
           FROM posts
           WHERE id = ?
             AND status = 'approved'
+            AND language = ?
           LIMIT 1
         `,
-        [postId]
+        [postId, requestedLanguage]
       );
 
       if (!rows.length) {
@@ -2603,9 +2834,13 @@ app.get(
         backendUrl
       );
 
-      const canonicalUrl = post.slug
-        ? `${appUrl}/${post.slug}.html`
-        : `${appUrl}/post/${post.id}`;
+      const articleLanguage = articleLanguageOf(post);
+      const canonicalUrl = withArticleLanguage(
+        post.slug
+          ? `${appUrl}/${post.slug}.html`
+          : `${appUrl}/post/${post.id}`,
+        articleLanguage
+      );
 
       // Serve metadata to social crawlers; redirect real human
       // visitors to the React SPA route so they never see the bot
@@ -2613,7 +2848,7 @@ app.get(
       if (!isSocialCrawler(req)) {
         return res.redirect(
           302,
-          `${appUrl}/post/${post.id}`
+          withArticleLanguage(`${appUrl}/post/${post.id}`, articleLanguage)
         );
       }
 
@@ -2637,7 +2872,10 @@ app.get(
           ? `<meta name="keywords" content="${escapeHtml(String(post.seo_keywords).slice(0, 500))}" />`
           : "",
         `<meta name="robots" content="index, follow" />`,
+        `<meta name="language" content="${articleLanguage === 'rw' ? 'Kinyarwanda' : 'English'}" />`,
+        `<meta property="og:locale" content="${articleLanguage === 'rw' ? 'rw_RW' : 'en_US'}" />`,
         `<link rel="canonical" href="${escaped.canonicalUrl}" />`,
+        ...articleLanguageMetaTags(post, canonicalUrl),
         `<link rel="icon" type="image/jpeg" href="https://www.rubavutoday.com/favicon.jpg" />`,
         `<link rel="apple-touch-icon" href="https://www.rubavutoday.com/favicon.jpg" />`,
 
@@ -2677,12 +2915,15 @@ app.get(
         metaTags.push(`<meta property="article:section" content="${escaped.category}" />`);
       }
 
-      const frontendUrl = post.slug
-        ? `${appUrl}/${post.slug}.html`
-        : `${appUrl}/post/${post.id}`;
+      const frontendUrl = withArticleLanguage(
+        post.slug
+          ? `${appUrl}/${post.slug}.html`
+          : `${appUrl}/post/${post.id}`,
+        articleLanguage
+      );
 
       const html = `<!DOCTYPE html>
-<html lang="rw">
+<html lang="${articleLanguage}">
 <head>
 <meta charset="utf-8" />
 ${metaTags.join('\n')}
@@ -2713,6 +2954,7 @@ app.get(
   '/:slug.html',
   async (req, res) => {
     const slug = String(req.params.slug || '').replace(/\.html$/i, '');
+    const requestedLanguage = normalizeArticleLanguage(req.query.lang, 'rw');
 
     if (!slug) {
       return res.status(404).send('Article not found');
@@ -2724,9 +2966,10 @@ app.get(
           SELECT *
           FROM posts
           WHERE slug = ?
+            AND language = ?
           LIMIT 1
         `,
-        [slug]
+        [slug, requestedLanguage]
       );
 
       if (!rows.length) {
@@ -2740,7 +2983,11 @@ app.get(
       const post = rows[0];
       const appUrl = process.env.PUBLIC_URL || process.env.FRONTEND_URL || 'https://www.rubavutoday.com';
       const backendUrl = process.env.BACKEND_URL || process.env.RENDER_EXTERNAL_URL || `${req.protocol}://${req.get('host')}`;
-      const canonical = new URL(`/${slug}.html`, appUrl).toString();
+      const articleLanguage = articleLanguageOf(post);
+      const canonical = withArticleLanguage(
+        new URL(`/${slug}.html`, appUrl).toString(),
+        articleLanguage
+      );
 
       // Serve the metadata page to social crawlers, but let real
       // human visitors reach the React app without hitting a redirect
@@ -2748,7 +2995,7 @@ app.get(
       if (!isSocialCrawler(req)) {
         return res.redirect(
           302,
-          `${appUrl}/post/${post.id}`
+          withArticleLanguage(`${appUrl}/post/${post.id}`, articleLanguage)
         );
       }
 
@@ -2770,7 +3017,10 @@ app.get(
       const category = escapeHtml(post.category || '');
       const postDate = post.createdDate || post.created_at || post.createdAt || post.date;
       const publishedTime = postDate ? new Date(postDate).toISOString() : '';
-      const frontendUrl = `${appUrl}/${slug}.html`;
+      const frontendUrl = withArticleLanguage(
+        `${appUrl}/${slug}.html`,
+        articleLanguage
+      );
 
       const metaTags = [
         `<title>${title} | Rubavu Today</title>`,
@@ -2779,7 +3029,10 @@ app.get(
           ? `<meta name="keywords" content="${escapeHtml(String(post.seo_keywords).slice(0, 500))}" />`
           : "",
         `<meta name="robots" content="index, follow" />`,
+        `<meta name="language" content="${articleLanguage === 'rw' ? 'Kinyarwanda' : 'English'}" />`,
+        `<meta property="og:locale" content="${articleLanguage === 'rw' ? 'rw_RW' : 'en_US'}" />`,
         `<link rel="canonical" href="${escapeHtml(canonical)}" />`,
+        ...articleLanguageMetaTags(post, canonical),
         `<link rel="icon" type="image/jpeg" href="https://www.rubavutoday.com/favicon.jpg" />`,
         `<link rel="apple-touch-icon" href="https://www.rubavutoday.com/favicon.jpg" />`,
         `<meta property="og:type" content="article" />`,
@@ -2818,7 +3071,7 @@ app.get(
       }
 
       const html = `<!DOCTYPE html>
-<html lang="rw">
+<html lang="${articleLanguage}">
 <head>
 <meta charset="utf-8" />
 ${metaTags.join('\n')}
@@ -3255,7 +3508,7 @@ app.get(
       const offset = (page - 1) * limit;
       const [posts] = await getPool().query(
         `
-          SELECT p.id, p.title, p.Author AS author, p.category, p.amakuru_department, p.status, p.image,
+          SELECT p.id, p.title, p.Author AS author, p.category, p.language, p.amakuru_department, p.status, p.image,
             p.createdDate AS created_at, p.updated_at, p.published_at, p.views
           FROM posts p
           WHERE ${whereSql}
@@ -3896,6 +4149,7 @@ app.post(
       const {
         title,
         category,
+        language,
         amakuru_department,
         description,
         youtube_url,
@@ -3950,6 +4204,15 @@ app.post(
       const isDraftRequest =
         requestedStatus ===
         'draft';
+
+      const articleLanguage =
+        normalizeArticleLanguage(language, isDraftRequest ? 'rw' : null);
+
+      if (!articleLanguage) {
+        return res.status(400).json({
+          error: 'Choose the article language before submitting.'
+        });
+      }
 
       const requestedDepartment = String(amakuru_department || '').trim();
       const amakuruDepartment = isAmakuruCategory(category)
@@ -4197,6 +4460,7 @@ app.post(
               title,
               slug,
               category,
+              language,
               amakuru_department,
               description,
               image,
@@ -4222,12 +4486,13 @@ app.post(
               approved_at,
               author_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
           `,
           [
             String(title).trim(),
             '',
             String(category).trim(),
+            articleLanguage,
             amakuruDepartment,
             description
               ? String(description)
@@ -4378,6 +4643,7 @@ app.put(
       const {
         title,
         category,
+        language,
         amakuru_department,
         description,
         youtube_url,
@@ -4425,6 +4691,19 @@ app.put(
       const existing =
         existingRows[0];
 
+      const requestedArticleLanguage =
+        normalizeArticleLanguage(language, null);
+
+      if (language !== undefined && !requestedArticleLanguage) {
+        return res.status(400).json({
+          error: 'Choose a valid article language.'
+        });
+      }
+
+      const updatedLanguage =
+        requestedArticleLanguage ||
+        normalizeArticleLanguage(existing.language, 'rw');
+
       const featuredFile =
         req.files &&
           req.files.image &&
@@ -4441,6 +4720,7 @@ app.put(
       const requestedTextUpdate =
         title !== undefined ||
         category !== undefined ||
+        language !== undefined ||
         description !== undefined ||
         youtube_url !== undefined ||
         author !== undefined ||
@@ -4664,6 +4944,15 @@ app.put(
         req.body.youtube_url_2 !== undefined ||
         req.body.youtube_url2 !== undefined ||
         req.body.youtubeUrl2 !== undefined ||
+        req.body.youtube_url_3 !== undefined ||
+        req.body.youtube_url3 !== undefined ||
+        req.body.youtubeUrl3 !== undefined ||
+        req.body.youtube_url_4 !== undefined ||
+        req.body.youtube_url4 !== undefined ||
+        req.body.youtubeUrl4 !== undefined ||
+        req.body.youtube_url_5 !== undefined ||
+        req.body.youtube_url5 !== undefined ||
+        req.body.youtubeUrl5 !== undefined ||
         req.body.youtube_urls !== undefined ||
         req.body.youtubeUrls !== undefined ||
         req.body.youtube_videos !== undefined;
@@ -4896,6 +5185,7 @@ app.put(
             title = ?,
             slug = ?,
             category = ?,
+            language = ?,
             amakuru_department = ?,
             description = ?,
             image = ?,
@@ -4925,6 +5215,8 @@ app.put(
           normalizedUpdatedSlug,
 
           updatedCategory,
+
+          updatedLanguage,
 
           amakuruDepartment,
 
@@ -5226,8 +5518,9 @@ const EMPLOYEE_ALL_POSTS_SELECT = `
   p.author_id,
   p.title,
   p.slug,
-  p.category,
-  p.amakuru_department,
+                    p.category,
+                    p.language,
+                    p.amakuru_department,
   p.status,
   p.image,
       p.youtube_url,
@@ -5573,8 +5866,9 @@ app.get(
   '/api/categories',
   async (req, res) => {
     try {
+      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
       const rows = await withCache(
-        'pub:categories',
+        `pub:categories:${articleLanguage}`,
         PUBLIC_CACHE_TTL.categories,
         async () => {
           const [result] = await getPool().query(
@@ -5592,10 +5886,12 @@ app.get(
           FROM categories c
           LEFT JOIN posts p ON p.category = c.name
             AND p.status = 'approved'
+            AND p.language = ?
           WHERE c.active = 1
           GROUP BY c.id, c.name, c.slug, c.icon, c.color, c.description, c.sort_order, c.active
           ORDER BY c.sort_order ASC, c.id ASC
-        `
+        `,
+            [articleLanguage]
           );
 
           return result;
@@ -5623,9 +5919,10 @@ app.get(
   async (req, res) => {
     try {
       const { slug } = req.params;
+      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
 
       const body = await withCache(
-        'pub:category:v3:' + String(slug),
+        `pub:category:v4:${articleLanguage}:${String(slug)}`,
         PUBLIC_CACHE_TTL.categoryDetail,
         async () => {
           const [rows] = await getPool().query(
@@ -5641,12 +5938,14 @@ app.get(
             c.active,
             COUNT(p.id) AS postCount
           FROM categories c
-          LEFT JOIN posts p ON p.category = c.name AND p.status = 'approved'
+          LEFT JOIN posts p ON p.category = c.name
+            AND p.status = 'approved'
+            AND p.language = ?
           WHERE c.slug = ? AND c.active = 1
           GROUP BY c.id, c.name, c.slug, c.icon, c.color, c.description, c.sort_order, c.active
           LIMIT 1
         `,
-            [String(slug)]
+            [articleLanguage, String(slug)]
           );
 
           if (!rows.length) {
@@ -5659,12 +5958,14 @@ app.get(
             fixedWhere: "p.status = 'approved'",
             filters: addMaxRowsFilter({
               category: category.name,
+              language: articleLanguage,
             }),
             selectFields: `
           p.id,
           p.title,
           p.slug,
           p.category,
+          p.language,
           p.amakuru_department,
           p.image,
           p.createdDate,
@@ -7480,6 +7781,15 @@ function extractYouTubeUrlsFromRequest(body = {}) {
   if (body.youtube_url_2 !== undefined) candidates.push(body.youtube_url_2);
   if (body.youtubeUrl2 !== undefined) candidates.push(body.youtubeUrl2);
   if (body.youtube_url2 !== undefined) candidates.push(body.youtube_url2);
+  if (body.youtube_url_3 !== undefined) candidates.push(body.youtube_url_3);
+  if (body.youtubeUrl3 !== undefined) candidates.push(body.youtubeUrl3);
+  if (body.youtube_url3 !== undefined) candidates.push(body.youtube_url3);
+  if (body.youtube_url_4 !== undefined) candidates.push(body.youtube_url_4);
+  if (body.youtubeUrl4 !== undefined) candidates.push(body.youtubeUrl4);
+  if (body.youtube_url4 !== undefined) candidates.push(body.youtube_url4);
+  if (body.youtube_url_5 !== undefined) candidates.push(body.youtube_url_5);
+  if (body.youtubeUrl5 !== undefined) candidates.push(body.youtubeUrl5);
+  if (body.youtube_url5 !== undefined) candidates.push(body.youtube_url5);
   if (Array.isArray(body.youtube_urls)) candidates.push(...body.youtube_urls);
   if (Array.isArray(body.youtubeUrls)) candidates.push(...body.youtubeUrls);
   if (Array.isArray(body.youtube_videos)) candidates.push(...body.youtube_videos);
@@ -7490,8 +7800,10 @@ function extractYouTubeUrlsFromRequest(body = {}) {
     if (!isValidYouTubeUrl(value)) {
       throw new Error('Invalid YouTube URL.');
     }
-    urls.push(value);
-    if (urls.length >= 2) break;
+    if (!urls.includes(value)) {
+      urls.push(value);
+    }
+    if (urls.length >= 5) break;
   }
 
   return urls;
@@ -7500,13 +7812,13 @@ function extractYouTubeUrlsFromRequest(body = {}) {
 function normalizeYouTubeUrlsForStorage(urls) {
   if (!Array.isArray(urls) || urls.length === 0) return null;
   const result = [];
-  for (let i = 0; i < urls.length && result.length < 2; i++) {
+  for (let i = 0; i < urls.length && result.length < 5; i++) {
     const value = String(urls[i] || '').trim();
-    if (value && isValidYouTubeUrl(value)) {
+    if (value && isValidYouTubeUrl(value) && !result.includes(value)) {
       result.push(value);
     }
   }
-  return result.length > 0 ? result.slice(0, 2) : null;
+  return result.length > 0 ? result.slice(0, 5) : null;
 }
 
 function isValidHttpUrl(value) {
@@ -10613,7 +10925,7 @@ app.use(
     ) {
       const message =
         error.code === 'LIMIT_FILE_SIZE'
-          ? 'Image is too large. Maximum allowed size is 15 MB.'
+          ? `Image is too large. Maximum allowed size is ${IMAGE_UPLOAD_MAX_KB} KB.`
           : 'File upload error: ' + error.message;
 
       return res.status(400).json({

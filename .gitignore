@@ -2,3 +2,7 @@ node_modules/
 .env
 .env.local
 uploads/
+migrations/backups/
+migrations/state/
+migrations/reports/
+migrations/logs/

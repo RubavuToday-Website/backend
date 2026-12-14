@@ -3,6 +3,8 @@ const crypto = require("crypto");
 const dotenv = require("dotenv");
 const path = require("path");
 const fs = require("fs");
+const net = require("net");
+const dns = require("dns").promises;
 
 /* =========================================================
    LOAD ENVIRONMENT VARIABLES
@@ -88,9 +90,9 @@ function normalizePemCertificate(value, sourceLabel = "certificate") {
 
 function getCaCertificate() {
   const caFile =
-    process.env.DB_SSL_CA_FILE ||
+    process.env.DB_SSL_CA_FILE || 
     "/etc/secrets/aiven-ca.pem";
-
+ 
   /* -------------------------------------------------------
      TRY RENDER SECRET FILE
   ------------------------------------------------------- */
@@ -226,6 +228,106 @@ function missingCaError(message) {
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getNat64PrefixAddress() {
+  const configured = String(
+    process.env.DB_NAT64_PREFIX || ""
+  ).trim();
+
+  if (!configured) {
+    return null;
+  }
+
+  const parts = configured.split("/");
+  const prefixLength =
+    parts.length === 1 ? 96 : Number(parts[1]);
+
+  if (prefixLength !== 96) {
+    return null;
+  }
+
+  let address = parts[0].trim();
+
+  if (!address.endsWith("::")) {
+    address += "::";
+  }
+
+  return net.isIP(address) === 6 ? address : null;
+}
+
+function toNat64Address(ipv4, prefixAddress) {
+  const octets = String(ipv4)
+    .split(".")
+    .map((part) => Number(part));
+
+  if (
+    octets.length !== 4 ||
+    octets.some(
+      (octet) =>
+        !Number.isInteger(octet) ||
+        octet < 0 ||
+        octet > 255
+    )
+  ) {
+    return null;
+  }
+
+  const high = ((octets[0] << 8) | octets[1]).toString(16);
+  const low = ((octets[2] << 8) | octets[3]).toString(16);
+
+  return `${prefixAddress}${high}:${low}`;
+}
+
+async function applyNat64Stream(config) {
+  const prefixAddress = getNat64PrefixAddress();
+
+  if (!prefixAddress || !config || !config.host) {
+    return config;
+  }
+
+  let ipv4 = null;
+  const hostIpVersion = net.isIP(config.host);
+
+  if (hostIpVersion === 4) {
+    ipv4 = config.host;
+  } else if (!hostIpVersion) {
+    try {
+      const addresses = await dns.lookup(config.host, {
+        all: true,
+      });
+
+      const match = addresses.find(
+        (entry) => entry.family === 4
+      );
+
+      ipv4 = match ? match.address : null;
+    } catch {
+      ipv4 = null;
+    }
+  }
+
+  if (!ipv4) {
+    return config;
+  }
+
+  const target = toNat64Address(ipv4, prefixAddress);
+
+  if (!target) {
+    return config;
+  }
+
+  config.stream = () =>
+    net.connect({
+      host: target,
+      port: config.port,
+    });
+
+  console.log(
+    `[database] IPv4-only database host routed through NAT64: ${config.host} -> ${target}`
+  );
+
+  return config;
 }
 
 function withTransientRetry(connectionPool) {
@@ -508,8 +610,9 @@ function getConnectionConfig(
 ========================================================= */
 
 async function createDatabasePool() {
-  const verifiedConfig =
-    getConnectionConfig(true);
+  const verifiedConfig = await applyNat64Stream(
+    getConnectionConfig(true)
+  );
 
   console.log(
     `[database] Connecting to ${verifiedConfig.host}:${verifiedConfig.port}`
@@ -620,8 +723,9 @@ async function createDatabasePool() {
      FALLBACK TLS CONNECTION
   ------------------------------------------------------- */
 
-  const fallbackConfig =
-    getConnectionConfig(false);
+  const fallbackConfig = await applyNat64Stream(
+    getConnectionConfig(false)
+  );
 
   console.log(
     "[database] Creating fallback SSL connection."
@@ -961,6 +1065,18 @@ async function init() {
   pool =
     await createDatabasePool();
 
+  if (
+    String(
+      process.env.DB_SKIP_MIGRATIONS || ""
+    ).toLowerCase() === "true"
+  ) {
+    console.log(
+      "[database] Skipping schema migrations (DB_SKIP_MIGRATIONS=true)."
+    );
+
+    return pool;
+  }
+
   /* =======================================================
      POSTS
   ======================================================= */
@@ -971,6 +1087,7 @@ async function init() {
       title VARCHAR(255) NOT NULL,
       slug VARCHAR(500) NULL UNIQUE,
       category VARCHAR(100) NOT NULL,
+      language VARCHAR(2) NOT NULL DEFAULT 'rw',
       description TEXT NOT NULL,
       image VARCHAR(500) DEFAULT NULL,
       images MEDIUMTEXT DEFAULT NULL,
@@ -998,6 +1115,7 @@ async function init() {
   ======================================================= */
 
   const postWorkflowColumns = [
+    ["language", "VARCHAR(2) NOT NULL DEFAULT 'rw'"],
     ["tags", "VARCHAR(500) DEFAULT NULL"],
     ["location", "VARCHAR(255) DEFAULT NULL"],
     ["summary", "TEXT DEFAULT NULL"],
@@ -1023,6 +1141,7 @@ async function init() {
   }
 
   const postIndexes = [
+    ["idx_posts_status_language_created", "CREATE INDEX idx_posts_status_language_created ON posts (status, language, createdDate, id)"],
     ["idx_posts_status_created", "CREATE INDEX idx_posts_status_created ON posts (status, createdDate, id)"],
     ["idx_posts_status_category", "CREATE INDEX idx_posts_status_category ON posts (status, category, createdDate)"],
     ["idx_posts_status_published", "CREATE INDEX idx_posts_status_published ON posts (status, published_at, id)"],
@@ -1891,6 +2010,10 @@ async function init() {
       "CREATE INDEX idx_posts_status_created ON posts(status, createdDate)",
     ],
     [
+      "idx_posts_status_id",
+      "CREATE INDEX idx_posts_status_id ON posts(status, id)",
+    ],
+    [
       "idx_posts_status_category",
       "CREATE INDEX idx_posts_status_category ON posts(status, category(100))",
     ],
@@ -2360,6 +2483,7 @@ module.exports = {
   init,
   getPool,
   closePool,
+  createDatabasePool,
   hashPassword,
   verifyPassword,
 };

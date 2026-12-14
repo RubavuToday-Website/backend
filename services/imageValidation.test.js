@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 
 const {
   detectImageFormat,
+  POST_MAX_IMAGES,
   readImageDimensions,
   validateImageBuffer,
   validatePostImageFiles,
@@ -79,9 +80,9 @@ test('accepts supported images within the size limit', () => {
   assert.equal(validateImageBuffer(makeWebp(640, 360)), null);
 });
 
-test('rejects images larger than 120 KB', () => {
-  const error = validateImageBuffer(makePng(800, 600, 130 * 1024));
-  assert.match(error, /120 KB/);
+test('rejects images larger than 300 KB', () => {
+  const error = validateImageBuffer(makePng(800, 600, 310 * 1024));
+  assert.match(error, /300 KB/);
 });
 
 test('rejects unsupported or invalid image content', () => {
@@ -89,20 +90,23 @@ test('rejects unsupported or invalid image content', () => {
   assert.ok(validateImageBuffer(Buffer.alloc(0)));
 });
 
-test('rejects more than two images per post', () => {
+test('rejects more than three images per post', () => {
   const files = [
+    { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
   ];
 
-  assert.match(validatePostImageFiles(files), /at most 2 images/);
+  assert.equal(POST_MAX_IMAGES, 3);
+  assert.match(validatePostImageFiles(files), /at most 3 images/);
 });
 
-test('accepts a valid pair of images', () => {
+test('accepts three valid images', () => {
   const files = [
     { buffer: makePng(1200, 630) },
     { buffer: makeJpeg(1200, 630) },
+    { buffer: makeWebp(640, 360) },
   ];
 
   assert.equal(validatePostImageFiles(files), null);
