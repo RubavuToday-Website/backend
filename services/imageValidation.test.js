@@ -90,23 +90,21 @@ test('rejects unsupported or invalid image content', () => {
   assert.ok(validateImageBuffer(Buffer.alloc(0)));
 });
 
-test('rejects more than three images per post', () => {
+test('rejects more than two images per post', () => {
   const files = [
-    { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
   ];
 
-  assert.equal(POST_MAX_IMAGES, 3);
-  assert.match(validatePostImageFiles(files), /at most 3 images/);
+  assert.equal(POST_MAX_IMAGES, 2);
+  assert.match(validatePostImageFiles(files), /at most 2 images/);
 });
 
-test('accepts three valid images', () => {
+test('accepts two valid images', () => {
   const files = [
     { buffer: makePng(1200, 630) },
     { buffer: makeJpeg(1200, 630) },
-    { buffer: makeWebp(640, 360) },
   ];
 
   assert.equal(validatePostImageFiles(files), null);
