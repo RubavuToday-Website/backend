@@ -32,6 +32,9 @@ const {
 } = require('./services/articleLanguage');
 const { createPostListQuery } = require('./services/postListQuery');
 const { createPublicPostsHandler } = require('./services/publicPostsFeed');
+const {
+  createPublicPostDetailHandlers,
+} = require('./services/publicPostDetails');
 
 function articleLanguageOf(post) {
   return normalizeArticleLanguage(post?.language, 'rw');
@@ -167,13 +170,6 @@ const PUBLIC_CACHE_TTL = {
   radio: Number(process.env.CACHE_TTL_RADIO || 60),
   sitemap: Number(process.env.CACHE_TTL_SITEMAP || 300),
 };
-
-const PUBLIC_POST_DETAIL_FIELDS = `
-  id, title, slug, category, language, description, summary, subtitle, excerpt,
-  image, images, content_blocks, createdDate, published_at, youtube_url, youtube_urls,
-  Author, author_profile_image, author_profile_image_url, tags, location,
-  views, seo_title, seo_description, seo_keywords, status
-`;
 
 /* Lightweight per-instance guard for read-heavy public endpoints. */
 const publicRateLimiter = createPublicRateLimiter();
@@ -2460,160 +2456,16 @@ app.get(
   }
 );
 
-app.get(
-  '/api/posts/:id',
-  async (req, res) => {
-    try {
-      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
-      const cacheKey = `pub:post:id:${articleLanguage}:${String(req.params.id)}`;
+const publicPostDetailHandlers = createPublicPostDetailHandlers({
+  getPool,
+  withCache,
+  cacheTtl: PUBLIC_CACHE_TTL.postDetail,
+  attachPostAuthors,
+  setPublicCacheHeaders,
+});
 
-      const post = await withCache(
-        cacheKey,
-        PUBLIC_CACHE_TTL.postDetail,
-        async () => {
-          const [rows] =
-            await getPool().query(
-              `
-            SELECT ${PUBLIC_POST_DETAIL_FIELDS}
-            FROM posts
-            WHERE id = ?
-            AND status = 'approved'
-            AND language = ?
-          `,
-              [
-                req.params.id,
-                articleLanguage,
-              ]
-            );
-
-          if (!rows.length) {
-            return null;
-          }
-
-          try {
-            await getPool().execute(
-              `
-            UPDATE posts
-            SET views = views + 1
-            WHERE id = ?
-          `,
-              [rows[0].id]
-            );
-          } catch (error) {
-            console.warn(
-              '[posts] View counter update failed:',
-              error.message
-            );
-          }
-
-          const row = rows[0];
-          row.views = Number(row.views || 0) + 1;
-
-          return (await attachPostAuthors([row]))[0];
-        }
-      );
-
-      if (!post) {
-        return res.status(404).json({
-          error:
-            'Post not found.'
-        });
-      }
-
-      setPublicCacheHeaders(res, {
-        maxAge: 300,
-        sMaxAge: 600,
-        swr: 86400,
-      });
-
-      res.json(post);
-    } catch (error) {
-      console.error(
-        'Fetch post error:',
-        error
-      );
-
-      res.status(500).json({
-        error:
-          'Unable to fetch post.'
-      });
-    }
-  }
-);
-
-app.get(
-  '/api/posts/slug/:slug',
-  async (req, res) => {
-    try {
-      const normalizedSlug = String(req.params.slug || '').replace(/\.html$/i, '');
-      const articleLanguage = normalizeArticleLanguage(req.query.language, 'rw');
-
-      const cacheKey = `pub:post:slug:${articleLanguage}:${normalizedSlug}`;
-
-      const post = await withCache(
-        cacheKey,
-        PUBLIC_CACHE_TTL.postDetail,
-        async () => {
-          const [rows] = await getPool().query(
-            `
-          SELECT ${PUBLIC_POST_DETAIL_FIELDS}
-          FROM posts
-          WHERE slug = ?
-            AND status = 'approved'
-            AND language = ?
-          LIMIT 1
-        `,
-            [normalizedSlug, articleLanguage]
-          );
-
-          if (!rows.length) {
-            return null;
-          }
-
-          try {
-            await getPool().execute(
-              `
-            UPDATE posts
-            SET views = views + 1
-            WHERE id = ?
-          `,
-              [rows[0].id]
-            );
-          } catch (error) {
-            console.warn(
-              '[posts] View counter update failed:',
-              error.message
-            );
-          }
-
-          const row = rows[0];
-          row.views = Number(row.views || 0) + 1;
-
-          return (await attachPostAuthors([row]))[0];
-        }
-      );
-
-      if (!post) {
-        return res.status(404).json({
-          error: 'Post not found.'
-        });
-      }
-
-      setPublicCacheHeaders(res, {
-        maxAge: 300,
-        sMaxAge: 600,
-        swr: 86400,
-      });
-
-      res.json(post);
-    } catch (error) {
-      console.error('Fetch post by slug error:', error);
-      res.status(500).json({
-        error: 'Unable to fetch post.'
-      });
-    }
-  }
-);
+app.get('/api/posts/:id', publicPostDetailHandlers.byId);
+app.get('/api/posts/slug/:slug', publicPostDetailHandlers.bySlug);
 
 app.get(
   '/post/:id',
