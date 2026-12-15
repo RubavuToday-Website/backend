@@ -15,6 +15,7 @@ const { chatWithGemini, chatSirGPT, translateTexts } = require('./services/gemin
 
 const {
   withCache,
+  closeCache,
   invalidateContentCaches,
   invalidateCategories,
   invalidateAdvertisements,
@@ -747,7 +748,7 @@ const profileUpload = multer({
 /* =========================================================
    POST IMAGE UPLOAD (Admin / Chief Editor / Employee)
    ---------------------------------------------------------
-   A post may carry at most 3 images and each image may be at
+   A post may carry at most 2 images and each image may be at
    most 300 KB. These limits are enforced here so they apply to
    every role and cannot be bypassed from the browser.
 ========================================================= */
@@ -3748,6 +3749,8 @@ app.put(
             'Post not found.'
         });
       }
+
+      const existing = existingRows[0];
 
       if (req.user.role_type === 'employee') {
         if (!hasEmployeePermission(req.user, 'reject_posts')) {
@@ -9085,7 +9088,7 @@ app.delete(
       const [existing] =
         await pool.query(
           `
-            SELECT id
+            SELECT id, full_name, email
             FROM employees
             WHERE id = ?
           `,
@@ -9113,8 +9116,8 @@ app.delete(
         action: 'employee.delete',
         targetType: 'employee',
         targetId: id,
-        targetTitle: existingRows[0].full_name || existingRows[0].email,
-        previousValue: existingRows[0].email,
+        targetTitle: existing[0].full_name || existing[0].email,
+        previousValue: existing[0].email,
       });
 
       res.json({
@@ -9530,7 +9533,7 @@ app.delete(
       const [existing] =
         await pool.query(
           `
-            SELECT id
+            SELECT id, full_name, email
             FROM chief_editors
             WHERE id = ?
           `,
@@ -9558,8 +9561,8 @@ app.delete(
         action: 'chief_editor.delete',
         targetType: 'chief_editor',
         targetId: id,
-        targetTitle: existingRows[0].full_name || existingRows[0].email,
-        previousValue: existingRows[0].email,
+        targetTitle: existing[0].full_name || existing[0].email,
+        previousValue: existing[0].email,
       });
 
       res.json({
@@ -10814,7 +10817,7 @@ async function startServer() {
     console.log(
       '[cloudinary] API Key:',
       process.env.CLOUDINARY_API_KEY
-        ? `${String(process.env.CLOUDINARY_API_KEY).slice(0, 4)}****`
+        ? 'LOADED'
         : 'MISSING'
     );
 

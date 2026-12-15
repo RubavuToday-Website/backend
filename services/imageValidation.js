@@ -1,5 +1,5 @@
 const POST_IMAGE_MAX_BYTES = 300 * 1024;
-const POST_MAX_IMAGES = 3;
+const POST_MAX_IMAGES = 2;
 
 const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp']);
 
