@@ -5,6 +5,11 @@ const path = require("path");
 const fs = require("fs");
 const net = require("net");
 const dns = require("dns").promises;
+const {
+  planPostSlugUpdates,
+  resolvePostSlugCollisions,
+  applyPostSlugUpdates,
+} = require("../services/postSlugNormalization");
 
 /* =========================================================
    LOAD ENVIRONMENT VARIABLES
@@ -1932,65 +1937,50 @@ async function init() {
 
   try {
     const [postRows] = await pool.query(`
-      SELECT id, title, slug
-      FROM posts
-      ORDER BY id ASC
+      SELECT
+        post.id,
+        post.title,
+        post.slug,
+        duplicate_slugs.keeper_id AS duplicate_slug_keeper_id
+      FROM posts AS post
+      LEFT JOIN (
+        SELECT slug, MIN(id) AS keeper_id
+        FROM posts
+        WHERE slug IS NOT NULL
+          AND TRIM(slug) <> ''
+        GROUP BY slug
+        HAVING COUNT(*) > 1
+      ) AS duplicate_slugs
+        ON duplicate_slugs.slug = post.slug
+      ORDER BY post.id ASC
     `);
 
-    for (const post of postRows) {
-      const base = String(post.title || "")
-        .toLowerCase()
-        .normalize("NFKD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/&/g, " and ")
-        .replace(/[^a-z0-9\s-]/g, " ")
-        .trim()
-        .replace(/\s+/g, "-")
-        .replace(/-+/g, "-")
-        .replace(/^-|-$/g, "");
+    const plan = planPostSlugUpdates(postRows);
+    console.log(
+      `[database] Post slug normalization processed ${postRows.length}/${postRows.length} posts; ${plan.updates.length} slugs need repair.`
+    );
 
-      let slug = base || `post-${post.id}`;
-      let candidate = slug;
-      let counter = 2;
+    await resolvePostSlugCollisions(
+      pool,
+      plan,
+      postRows.length,
+      { log: console.log }
+    );
+    const affectedRows = await applyPostSlugUpdates(
+      pool,
+      plan.updates,
+      { log: console.log }
+    );
 
-      while (true) {
-        const [existing] = await pool.query(
-          `
-            SELECT id
-            FROM posts
-            WHERE slug = ?
-              AND id != ?
-            LIMIT 1
-          `,
-          [candidate, post.id]
-        );
-
-        if (!existing.length) {
-          break;
-        }
-
-        candidate = `${slug}-${counter}`;
-        counter += 1;
-      }
-
-      if (post.slug !== candidate) {
-        await pool.query(
-          `
-            UPDATE posts
-            SET slug = ?
-            WHERE id = ?
-          `,
-          [candidate, post.id]
-        );
-      }
-    }
-
-    console.log("[database] Post slugs normalized.");
+    console.log(
+      `[database] Post slug normalization completed: ${postRows.length} posts processed, ${affectedRows} slugs updated.`
+    );
   } catch (error) {
     console.error(
-      "[migration] Post slug normalization failed:",
+      `[migration] Post slug normalization failed (${error.code || "UNKNOWN"}):`,
       error.message
     );
+    throw error;
   }
 
   /* =======================================================
