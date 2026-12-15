@@ -1101,7 +1101,8 @@ async function init() {
       rejection_reason TEXT DEFAULT NULL,
       author_profile_image VARCHAR(500) DEFAULT NULL,
       author_profile_image_url VARCHAR(500) DEFAULT NULL,
-      author_profile_image_public_id VARCHAR(255) DEFAULT NULL
+      author_profile_image_public_id VARCHAR(255) DEFAULT NULL,
+      KEY idx_posts_status_language_created (status, language, createdDate, id)
     )
   `);
 
@@ -1115,7 +1116,6 @@ async function init() {
   ======================================================= */
 
   const postWorkflowColumns = [
-    ["language", "VARCHAR(2) NOT NULL DEFAULT 'rw'"],
     ["tags", "VARCHAR(500) DEFAULT NULL"],
     ["location", "VARCHAR(255) DEFAULT NULL"],
     ["summary", "TEXT DEFAULT NULL"],
@@ -1140,8 +1140,13 @@ async function init() {
     }
   }
 
+  if (!(await columnExists("posts", "language"))) {
+    console.error(
+      "[database] posts.language is missing. Run scripts/migratePostsLanguage.js before enabling article feeds."
+    );
+  }
+
   const postIndexes = [
-    ["idx_posts_status_language_created", "CREATE INDEX idx_posts_status_language_created ON posts (status, language, createdDate, id)"],
     ["idx_posts_status_created", "CREATE INDEX idx_posts_status_created ON posts (status, createdDate, id)"],
     ["idx_posts_status_category", "CREATE INDEX idx_posts_status_category ON posts (status, category, createdDate)"],
     ["idx_posts_status_published", "CREATE INDEX idx_posts_status_published ON posts (status, published_at, id)"],

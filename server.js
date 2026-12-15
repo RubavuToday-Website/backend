@@ -25,7 +25,12 @@ const {
   normalizeAmakuruDepartment,
   requiresAmakuruDepartmentOnUpdate,
 } = require('./services/amakuruDepartments');
-const { normalizeArticleLanguage } = require('./services/articleLanguage');
+const {
+  normalizeArticleLanguage,
+  canChangeArticleLanguage,
+} = require('./services/articleLanguage');
+const { createPostListQuery } = require('./services/postListQuery');
+const { createPublicPostsHandler } = require('./services/publicPostsFeed');
 
 function articleLanguageOf(post) {
   return normalizeArticleLanguage(post?.language, 'rw');
@@ -1670,117 +1675,7 @@ function buildMixedFeed(rows, limit, recencyRatio = 0.6, runLength = 3) {
   return mixed;
 }
 
-async function queryPostList({ fixedWhere = '1=1', fixedParams = [], filters = {}, selectFields = 'p.*, p.Author AS author_name' }) {
-  const conditions = [fixedWhere];
-  const params = [...fixedParams];
-
-  if (filters.status) {
-    conditions.push('p.status = ?');
-    params.push(filters.status);
-  }
-  if (filters.language) {
-    conditions.push('p.language = ?');
-    params.push(filters.language);
-  }
-  if (filters.category) {
-    conditions.push('p.category = ?');
-    params.push(filters.category);
-  }
-  if (filters.department) {
-    conditions.push('LOWER(p.amakuru_department) = LOWER(?)');
-    params.push(filters.department);
-  }
-  if (filters.author) {
-    conditions.push('p.Author LIKE ?');
-    params.push(`%${filters.author}%`);
-  }
-  if (filters.search) {
-    conditions.push('(p.title LIKE ? OR p.description LIKE ? OR p.Author LIKE ? OR p.category LIKE ? OR p.amakuru_department LIKE ?)');
-    const like = `%${filters.search}%`;
-    params.push(like, like, like, like, like);
-  }
-  if (filters.from) {
-    conditions.push('p.createdDate >= ?');
-    params.push(`${filters.from} 00:00:00`);
-  }
-  if (filters.to) {
-    conditions.push('p.createdDate <= ?');
-    params.push(`${filters.to} 23:59:59`);
-  }
-
-  const whereSql = conditions.join(' AND ');
-
-  const [[countRow]] = await getPool().query(
-    `SELECT COUNT(*) AS total FROM posts p WHERE ${whereSql}`,
-    params
-  );
-
-  const total = Number(countRow.total || 0);
-
-  let rows;
-  if (filters.hasPaging) {
-    const offset = (filters.page - 1) * filters.limit;
-    const [result] = await getPool().query(
-      `
-        SELECT ${selectFields}
-        FROM posts p
-        WHERE ${whereSql}
-        ORDER BY p.id DESC
-        LIMIT ? OFFSET ?
-      `,
-      [...params, filters.limit, offset]
-    );
-    rows = result;
-  } else if (filters.maxRows) {
-    /* Opt-in bounded public feed: mix the newest posts with older ones,
-       then trim to the configured cap. */
-    const fetchLimit = Math.max(filters.maxRows * 10, 200);
-    const [result] = await getPool().query(
-      `
-        SELECT ${selectFields}
-        FROM posts p
-        WHERE ${whereSql}
-        ORDER BY p.createdDate DESC, p.id DESC
-        LIMIT ?
-      `,
-      [...params, fetchLimit]
-    );
-    rows = buildMixedFeed(result, filters.maxRows);
-  } else if (filters.publicFeed) {
-    /* Unbounded public feed: return the complete approved collection,
-       newest first, so no published article is hidden by a row cap. */
-    const [result] = await getPool().query(
-      `
-        SELECT ${selectFields}
-        FROM posts p
-        WHERE ${whereSql}
-        ORDER BY p.createdDate DESC, p.id DESC
-      `,
-      params
-    );
-    rows = result;
-  } else {
-    const [result] = await getPool().query(
-      `
-        SELECT ${selectFields}
-        FROM posts p
-        WHERE ${whereSql}
-        ORDER BY
-          CASE
-            WHEN p.status = 'pending' THEN 1
-            WHEN p.status = 'approved' THEN 2
-            WHEN p.status = 'rejected' THEN 3
-            ELSE 4
-          END,
-          p.id DESC
-      `,
-      params
-    );
-    rows = result;
-  }
-
-  return { rows, total, page: filters.page, limit: filters.limit };
-}
+const queryPostList = createPostListQuery({ getPool, buildMixedFeed });
 
 /* =========================================================
    AUTHENTICATION
@@ -2217,86 +2112,15 @@ async function attachPostAuthors(posts) {
 
 app.get(
   '/api/posts',
-  async (req, res) => {
-    try {
-      const filters = parsePostListFilters(req);
-      filters.language = normalizeArticleLanguage(req.query.language, 'rw');
-
-      if (!filters.hasPaging) {
-        /* Public feed: bound result set (array shape preserved). */
-        Object.assign(filters, addMaxRowsFilter(filters));
-      }
-
-      const cacheKey = 'pub:posts:list:v6:' + JSON.stringify({
-        search: filters.search,
-        language: filters.language,
-        category: filters.category,
-        department: filters.department,
-        hasPaging: filters.hasPaging,
-        page: filters.page,
-        limit: filters.limit,
-      });
-
-      const body = await withCache(
-        cacheKey,
-        PUBLIC_CACHE_TTL.postsList,
-        async () => {
-          const { rows, total, page, limit } = await queryPostList({
-            fixedWhere: "p.status = 'approved'",
-            filters,
-            selectFields: `
-          p.id,
-          p.title,
-          p.slug,
-          p.category,
-          p.language,
-          p.amakuru_department,
-          p.image,
-          p.createdDate,
-          p.youtube_url,
-          p.youtube_urls,
-          p.Author,
-          p.author_profile_image,
-          p.status,
-          SUBSTRING(p.description, 1, 400) AS description
-        `,
-          });
-
-          const enriched = await attachPostAuthors(rows);
-
-          if (filters.hasPaging) {
-            return {
-              posts: enriched,
-              total,
-              page,
-              pageCount: Math.ceil(total / limit),
-              limit,
-            };
-          }
-
-          return enriched;
-        }
-      );
-
-      setPublicCacheHeaders(res, {
-        maxAge: 30,
-        sMaxAge: 60,
-        swr: 120,
-      });
-
-      res.json(body);
-    } catch (error) {
-      console.error(
-        'Fetch public posts error:',
-        error
-      );
-
-      res.status(500).json({
-        error:
-          'Unable to fetch posts.'
-      });
-    }
-  }
+  createPublicPostsHandler({
+    parsePostListFilters,
+    addMaxRowsFilter,
+    queryPostList,
+    attachPostAuthors,
+    withCache,
+    cacheTtl: PUBLIC_CACHE_TTL.postsList,
+    setPublicCacheHeaders,
+  })
 );
 
 app.get(
@@ -4697,6 +4521,15 @@ app.put(
       if (language !== undefined && !requestedArticleLanguage) {
         return res.status(400).json({
           error: 'Choose a valid article language.'
+        });
+      }
+
+      if (
+        language !== undefined &&
+        !canChangeArticleLanguage(userRole, existing.language, requestedArticleLanguage)
+      ) {
+        return res.status(403).json({
+          error: 'Only Admins and Chief Editors can change an existing post language.'
         });
       }
 

@@ -10,21 +10,31 @@ function isArticleLanguage(value) {
   return normalizeArticleLanguage(value) === value;
 }
 
+function canChangeArticleLanguage(role, currentLanguage, requestedLanguage) {
+  const current = normalizeArticleLanguage(currentLanguage, 'rw');
+  const requested = normalizeArticleLanguage(requestedLanguage, null);
+  if (!requested || current === requested) return true;
+
+  return ['admin', 'chief_editor'].includes(
+    String(role || '').trim().toLowerCase()
+  );
+}
+
 const RW_MARKERS = Object.freeze([
   'amakuru', 'abaturage', 'uburezi', 'ubuzima', 'ubukungu', 'imyidagaduro',
-  'imikino', 'inkuru', 'iyi', 'iyo', 'muri', 'ku', 'kuri', 'wa', 'ya', 'yi',
-  'yagize', 'yavuze', 'yari', 'ari', 'ni', 'nta', 'nka', 'cyane', 'mushya',
-  'mashya', 'agezweho', 'hagati', 'munsi', 'ubwo', 'nabwo', 'kwari', 'bavuze',
-  'bacye', 'turimo', 'dufite', 'iryo', 'uri', 'uyu', 'ubu', 'ntibyashobotse',
+  'imikino', 'inkuru', 'yagize', 'yavuze', 'mushya', 'mashya', 'agezweho',
+  'hagati', 'munsi', 'ntibyashobotse', 'akarere', 'abanyarwanda', 'igihugu',
+  'umuyobozi', 'ubuyobozi', 'yatangaje', 'yabwiye', 'urwego', 'bemeje',
+  'icyiciro', 'umwaka', 'yabaye', 'bashya', 'yemeje', 'ibihugu', 'abanyamakuru',
 ]);
 
 const EN_MARKERS = Object.freeze([
-  'the', 'and', 'in', 'of', 'to', 'a', 'is', 'are', 'was', 'were', 'for', 'on',
-  'with', 'this', 'that', 'from', 'by', 'said', 'says', 'has', 'have', 'had',
   'news', 'report', 'reports', 'government', 'minister', 'people', 'according',
   'announced', 'during', 'after', 'before', 'against', 'between', 'country',
   'district', 'education', 'health', 'economy', 'sports', 'entertainment',
   'police', 'officials', 'meeting', 'program', 'project', 'million', 'year',
+  'national', 'international', 'president', 'school', 'university', 'business',
+  'election', 'court', 'families', 'services', 'support', 'policy',
 ]);
 
 function tokenize(text) {
@@ -36,7 +46,6 @@ function tokenize(text) {
 
 function classifyPostLanguage(post) {
   const source = [
-    post?.title,
     post?.summary,
     post?.description,
     post?.seo_description,
@@ -44,29 +53,45 @@ function classifyPostLanguage(post) {
   ].filter(Boolean).join(' ');
 
   const tokens = tokenize(source);
-  if (!tokens.length) return null;
+  if (tokens.length < 30) return null;
 
   const counts = new Map();
   tokens.forEach((token) => counts.set(token, (counts.get(token) || 0) + 1));
 
-  let rwScore = 0;
-  let enScore = 0;
+  const scoreMarkers = (markers) => {
+    let score = 0;
+    let matches = 0;
+    markers.forEach((marker) => {
+      if (counts.has(marker)) {
+        matches += 1;
+        score += Math.min(counts.get(marker), 4);
+      }
+    });
+    return { score, matches };
+  };
 
-  RW_MARKERS.forEach((marker) => {
-    if (counts.has(marker)) rwScore += Math.min(counts.get(marker), 4);
-  });
+  const rw = scoreMarkers(RW_MARKERS);
+  const en = scoreMarkers(EN_MARKERS);
+  const difference = Math.abs(rw.score - en.score);
+  if (difference < 3) return null;
 
-  EN_MARKERS.forEach((marker) => {
-    if (counts.has(marker)) enScore += Math.min(counts.get(marker), 4);
-  });
+  const winner = rw.score > en.score ? rw : en;
+  const loser = rw.score > en.score ? en : rw;
+  if (
+    winner.score < 5 ||
+    winner.matches < 3 ||
+    winner.score < loser.score * 1.5
+  ) {
+    return null;
+  }
 
-  if (rwScore === enScore) return null;
-  return rwScore > enScore ? 'rw' : 'en';
+  return rw.score > en.score ? 'rw' : 'en';
 }
 
 module.exports = {
   ARTICLE_LANGUAGES,
   normalizeArticleLanguage,
   isArticleLanguage,
+  canChangeArticleLanguage,
   classifyPostLanguage,
 };
