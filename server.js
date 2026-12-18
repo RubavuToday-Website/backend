@@ -715,7 +715,7 @@ function imageFileFilter(req, file, cb) {
 
 /* Every dashboard image upload (posts, profiles, ads, media library) is
    capped at the same size so the rule cannot be bypassed from any role. */
-const IMAGE_UPLOAD_MAX_BYTES = 300 * 1024; // 300 KB
+const IMAGE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 const IMAGE_UPLOAD_MAX_KB = IMAGE_UPLOAD_MAX_BYTES / 1024;
 
 const upload = multer({
@@ -744,12 +744,13 @@ const profileUpload = multer({
 /* =========================================================
    POST IMAGE UPLOAD (Admin / Chief Editor / Employee)
    ---------------------------------------------------------
-   A post may carry at most 2 images and each image may be at
-   most 300 KB. These limits are enforced here so they apply to
+   A post may carry at most 4 images and each image may be at
+   most 3 MB. These limits are enforced here so they apply to
    every role and cannot be bypassed from the browser.
 ========================================================= */
 
-const POST_IMAGE_MAX_BYTES = IMAGE_UPLOAD_MAX_BYTES;
+const POST_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+const POST_IMAGE_MAX_KB = POST_IMAGE_MAX_BYTES / 1024;
 
 const ARTICLE_TITLE_MAX_LENGTH = 119;
 
@@ -761,7 +762,7 @@ const postUpload = multer({
   fileFilter: imageFileFilter,
   limits: {
     /* busboy rejects a file the moment its size reaches `fileSize`, so we
-       pass POST_IMAGE_MAX_BYTES + 1 to allow a file of exactly 300 KB and
+       pass POST_IMAGE_MAX_BYTES + 1 to allow a file of exactly 3 MB and
        reject anything larger. validatePostImages() below is the exact,
        authoritative check. */
     fileSize: POST_IMAGE_MAX_BYTES + 1,
@@ -784,7 +785,7 @@ function postImageUpload(req, res, next) {
       if (error instanceof multer.MulterError) {
         if (error.code === 'LIMIT_FILE_SIZE') {
           return res.status(400).json({
-            error: `Each image must be ${IMAGE_UPLOAD_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`
+            error: `Each image must be ${POST_IMAGE_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`
           });
         }
 
@@ -838,7 +839,7 @@ function validatePostImages(files) {
   );
 
   if (tooLarge) {
-    return `Each image must be ${IMAGE_UPLOAD_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
+    return `Each image must be ${POST_IMAGE_MAX_KB} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
   }
 
   return validatePostImageFiles(list);

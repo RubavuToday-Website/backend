@@ -1,5 +1,5 @@
-const POST_IMAGE_MAX_BYTES = 300 * 1024;
-const POST_MAX_IMAGES = 2;
+const POST_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+const POST_MAX_IMAGES = 4;
 
 const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp']);
 
@@ -11,9 +11,9 @@ const FORMAT_LABELS = {
 
 const FORMAT_MESSAGE =
   'Only JPEG, JPG, PNG, and WebP images are allowed.';
-const COMPRESS_IMAGE_URL = 'https://imresizer.com/resize-image-to-300kb';
+const COMPRESS_IMAGE_URL = 'https://imresizer.com/';
 const SIZE_MESSAGE =
-  `Each image must be ${Math.round(POST_IMAGE_MAX_BYTES / 1024)} KB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
+  `Each image must be 3 MB or smaller. Compress your image here: ${COMPRESS_IMAGE_URL}`;
 const COUNT_MESSAGE =
   `You can upload at most ${POST_MAX_IMAGES} images per post.`;
 

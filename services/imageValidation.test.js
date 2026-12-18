@@ -80,13 +80,13 @@ test('accepts supported images within the size limit', () => {
   assert.equal(validateImageBuffer(makeWebp(640, 360)), null);
 });
 
-test('accepts images exactly 300 KB', () => {
-  assert.equal(validateImageBuffer(makePng(800, 600, 300 * 1024)), null);
+test('accepts images exactly 3 MB', () => {
+  assert.equal(validateImageBuffer(makePng(800, 600, 3 * 1024 * 1024)), null);
 });
 
-test('rejects images larger than 300 KB', () => {
-  const error = validateImageBuffer(makePng(800, 600, 300 * 1024 + 1));
-  assert.match(error, /300 KB/);
+test('rejects images larger than 3 MB', () => {
+  const error = validateImageBuffer(makePng(800, 600, 3 * 1024 * 1024 + 1));
+  assert.match(error, /3 MB/);
 });
 
 test('rejects unsupported or invalid image content', () => {
@@ -94,21 +94,25 @@ test('rejects unsupported or invalid image content', () => {
   assert.ok(validateImageBuffer(Buffer.alloc(0)));
 });
 
-test('rejects more than two images per post', () => {
+test('rejects more than four images per post', () => {
   const files = [
+    { buffer: makePng(1200, 630) },
+    { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
     { buffer: makePng(1200, 630) },
   ];
 
-  assert.equal(POST_MAX_IMAGES, 2);
-  assert.match(validatePostImageFiles(files), /at most 2 images/);
+  assert.equal(POST_MAX_IMAGES, 4);
+  assert.match(validatePostImageFiles(files), /at most 4 images/);
 });
 
-test('accepts two valid images', () => {
+test('accepts four valid images', () => {
   const files = [
     { buffer: makePng(1200, 630) },
     { buffer: makeJpeg(1200, 630) },
+    { buffer: makeWebp(640, 360) },
+    { buffer: makePng(800, 600) },
   ];
 
   assert.equal(validatePostImageFiles(files), null);
