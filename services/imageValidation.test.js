@@ -80,8 +80,12 @@ test('accepts supported images within the size limit', () => {
   assert.equal(validateImageBuffer(makeWebp(640, 360)), null);
 });
 
+test('accepts images exactly 300 KB', () => {
+  assert.equal(validateImageBuffer(makePng(800, 600, 300 * 1024)), null);
+});
+
 test('rejects images larger than 300 KB', () => {
-  const error = validateImageBuffer(makePng(800, 600, 310 * 1024));
+  const error = validateImageBuffer(makePng(800, 600, 300 * 1024 + 1));
   assert.match(error, /300 KB/);
 });
 
