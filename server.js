@@ -7738,6 +7738,27 @@ app.put(
   updateRadioSettings
 );
 
+app.get(
+  '/api/admin/radio/settings',
+  requireAuth,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      res.json(await readRadioSettings());
+    } catch (error) {
+      console.error('Fetch admin radio settings error:', error);
+      res.status(500).json({ error: 'Unable to fetch radio settings.' });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/radio/settings',
+  requireAuth,
+  requireAdmin,
+  updateRadioSettings
+);
+
 app.post(
   '/api/admin/radio',
   requireAuth,
